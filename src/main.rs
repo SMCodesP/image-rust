@@ -40,9 +40,15 @@ async fn handler(event: LambdaEvent<Value>) -> Result<Value, LambdaError> {
         "Time to download image: {} ms",
         start_download.elapsed().as_millis()
     );
-    let processed_image =
-        image_processor::process_image(&image_data, &content_type, operations).await?;
-    let content_type = output_content_type(operations);
+    // `original` (URL sem query) devolve o arquivo como foi enviado, sem recodificar.
+    let (processed_image, content_type) = if operations == "original" {
+        (image_data, content_type)
+    } else {
+        (
+            image_processor::process_image(&image_data, &content_type, operations).await?,
+            output_content_type(operations),
+        )
+    };
 
     if processed_image.len() > MAX_INLINE_IMAGE_BYTES {
         background_processing(
@@ -197,6 +203,5 @@ mod tests {
     fn content_type_follows_output_format() {
         assert_eq!(output_content_type("format=png"), "image/png");
         assert_eq!(output_content_type("width=10"), "image/webp");
-        assert_eq!(output_content_type("original"), "image/webp");
     }
 }
