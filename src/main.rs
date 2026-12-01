@@ -11,6 +11,9 @@ use serde_json::{json, Value};
 const TRANSFORMED_IMAGE_CACHE_TTL: &str = "max-age=3600";
 const S3_BUCKET_ORIGINAL: &str = "mw-cms-media";
 const S3_BUCKET_OPTIMIZED: &str = "mw-cms-optimized";
+// Resposta bufferizada da Lambda: máx. 6 MB já em base64 (~4,7 MB de imagem).
+// Acima disso grava no S3 e redireciona; o CloudFront entrega do bucket otimizado.
+const MAX_INLINE_IMAGE_BYTES: usize = 4_500_000;
 
 #[tokio::main]
 async fn main() -> Result<(), LambdaError> {
@@ -39,6 +42,20 @@ async fn handler(event: LambdaEvent<Value>) -> Result<Value, LambdaError> {
     );
     let processed_image =
         image_processor::process_image(&image_data, &content_type, operations).await?;
+    let content_type = output_content_type(operations);
+
+    if processed_image.len() > MAX_INLINE_IMAGE_BYTES {
+        background_processing(
+            s3_client,
+            original_path.clone(),
+            operations.to_string(),
+            processed_image,
+            content_type.clone(),
+        )
+        .await?;
+        println!("Image too large to return inline, redirecting to cached copy");
+        return Ok(redirect_response(&viewer_url(&original_path, operations)));
+    }
 
     let bg_client = s3_client.clone();
     let bg_path = original_path.clone();
@@ -115,6 +132,44 @@ async fn download_original_image(
     Ok((data, content_type))
 }
 
+/// Mesmo formato que o image_processor escolhe (sem `format` ele gera WebP).
+fn output_content_type(operations: &str) -> String {
+    let format = operations
+        .split(',')
+        .find_map(|op| op.strip_prefix("format="))
+        .unwrap_or("webp");
+    match format {
+        "png" => "image/png",
+        "avif" => "image/avif",
+        "jpg" => "image/jpeg",
+        _ => "image/webp",
+    }
+    .to_string()
+}
+
+/// Desfaz o rewrite da CloudFront Function: /<path>/<ops> -> /<path>?<ops com &>.
+/// O `r=1` (ignorado pela function) evita que o navegador guarde um redirect para a
+/// própria URL: a response headers policy troca o Cache-Control por max-age de 1 ano.
+fn viewer_url(original_path: &str, operations: &str) -> String {
+    if operations == "original" {
+        format!("/{}?r=1", original_path)
+    } else {
+        format!("/{}?{}&r=1", original_path, operations.replace(',', "&"))
+    }
+}
+
+fn redirect_response(location: &str) -> Value {
+    json!({
+        "statusCode": 302,
+        "headers": {
+            "Location": location,
+            // não cachear o redirect: o próximo acesso já sai do bucket otimizado
+            "Cache-Control": "no-store",
+        },
+        "body": "",
+    })
+}
+
 fn build_response(status: u16, content_type: &str, body: &[u8]) -> Value {
     json!({
         "statusCode": status,
@@ -125,4 +180,23 @@ fn build_response(status: u16, content_type: &str, body: &[u8]) -> Value {
         "body": BASE64_STANDARD.encode(body),
         "isBase64Encoded": true
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_url_reverts_cloudfront_rewrite() {
+        assert_eq!(viewer_url("m/a.webp", "format=png"), "/m/a.webp?format=png&r=1");
+        assert_eq!(viewer_url("m/a.webp", "format=png,width=10"), "/m/a.webp?format=png&width=10&r=1");
+        assert_eq!(viewer_url("m/a.webp", "original"), "/m/a.webp?r=1");
+    }
+
+    #[test]
+    fn content_type_follows_output_format() {
+        assert_eq!(output_content_type("format=png"), "image/png");
+        assert_eq!(output_content_type("width=10"), "image/webp");
+        assert_eq!(output_content_type("original"), "image/webp");
+    }
 }
